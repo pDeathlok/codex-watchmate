@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "codex-watchmate": {
+      "cwd": ".",
+      "command": "python3",
+      "args": ["./scripts/server.py"]
+    }
+  }
+}

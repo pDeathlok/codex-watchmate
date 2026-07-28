@@ -1,0 +1,26 @@
+{
+  "name": "codex-watchmate",
+  "version": "0.6.3",
+  "description": "Local-first Codex usage monitor, task dashboard, and macOS pet companion.",
+  "author": {
+    "name": "pDeathlok"
+  },
+  "license": "MIT",
+  "keywords": ["codex", "usage", "tasks", "status", "productivity"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Watchmate for Codex",
+    "shortDescription": "查看剩余用量、任务进度和风险提醒。",
+    "longDescription": "Watchmate for Codex 只读分析本机 Codex 状态，提供 macOS 菜单栏与自定义宠物增强层。它汇总用量和任务风险，并为官方 Codex 宠物增加安全放行的右键快速输入、新对话和原始菜单入口。",
+    "developerName": "pDeathlok",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read"],
+    "defaultPrompt": [
+      "查看 Watchmate for Codex 状态总览",
+      "哪些任务还在执行或可能卡住？",
+      "检查剩余用量和重置时间"
+    ],
+    "brandColor": "#14B8A6"
+  }
+}
