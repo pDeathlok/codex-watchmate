@@ -1,16 +1,17 @@
 ---
 name: codex-watchmate
-description: 查看本机 Codex 剩余用量、最近任务状态、疑似卡住或失败任务，并管理 macOS 自定义宠物增强入口。用户询问“剩余用量”“任务进度”“Codex 状态”“有没有卡住”“执行情况”或“宠物/咩咩”时使用。
+description: 查看本机 Codex 剩余用量、OpenAI API 预付余额记录、最近任务状态、疑似卡住或失败任务，并管理 macOS 自定义宠物增强入口。用户询问“剩余用量”“API 余额”“任务进度”“Codex 状态”“有没有卡住”“执行情况”或“宠物/咩咩”时使用。
 ---
 
 # Watchmate for Codex
 
-使用 `codex_watchmate_dashboard` 获取默认总览。只有用户明确追问某一类数据时，才单独调用 `codex_watchmate_usage` 或 `codex_watchmate_tasks`。
+使用 `codex_watchmate_dashboard` 获取默认总览。用户询问某一类数据时，按需调用 `codex_watchmate_usage`、`codex_watchmate_api_balance` 或 `codex_watchmate_tasks`。
 
 ## 展示规则
 
 - 先给结论：是否有执行中、疑似卡住、失败或高用量风险。
 - 用量同时展示“已用”和“剩余”，并写明窗口与重置时间。
+- API 余额展示美元金额和最新记录时间，注明来自账单页的手动记录。没有记录时，引导用户从 Watchmate 菜单栏打开账单页并录入。
 - 任务最多展示 8 条，优先级为：失败、疑似卡住、执行中、等待、最近完成。
 - `estimated` 为 true 时明确说明状态是根据本地事件推断，不宣称是 Codex 官方实时状态。
 - 不展示完整用户提示词、工具输出、认证文件内容或会话正文。

@@ -1,14 +1,15 @@
 # Watchmate for Codex
 
-Watchmate for Codex 是一个本地、只读的 Codex 桌面插件和 macOS 菜单栏组件，用来回答三个问题：
+Watchmate for Codex 是一个本地 Codex 桌面插件和 macOS 菜单栏组件，用来回答三个问题：
 
-1. 我还剩多少用量，什么时候重置？
+1. 我还剩多少 Codex 用量，什么时候重置？OpenAI API 预付余额还有多少？
 2. 哪些任务正在执行、已经完成或可能卡住？
 3. 现在最值得我处理的异常是什么？
 
 ## 首版能力
 
 - 展示 5 小时和 7 天窗口的已用/剩余比例及本地重置时间。
+- 记录 OpenAI API 组织的预付余额，显示最近记录时间、金额变化和历史。
 - 汇总最近任务标题、工作目录、更新时间和 token 消耗。
 - 根据当前轮次是否完成与最后事件时间，推断 `running`、`completed`、`possibly_stuck`、`failed`。
 - 读取原生批处理任务状态与错误。
@@ -21,12 +22,14 @@ Watchmate for Codex 是一个本地、只读的 Codex 桌面插件和 macOS 菜�
 
 - `查看 Watchmate for Codex 状态总览`
 - `我还剩多少 Codex 用量？`
+- `查看 OpenAI API 余额记录`
 - `哪些任务正在执行或可能卡住？`
 
-插件包含三个只读 MCP 工具：
+插件包含四个只读 MCP 工具：
 
 - `codex_watchmate_dashboard`
 - `codex_watchmate_usage`
+- `codex_watchmate_api_balance`
 - `codex_watchmate_tasks`
 
 ## macOS 菜单栏组件
@@ -39,7 +42,15 @@ zsh macos/build.sh
 
 产物位于 `dist/Watchmate for Codex.app`。将它拖入 `/Applications` 后启动，即可使用“登录时启动”。应用每 15 秒刷新一次，并在任务变为完成、失败或疑似卡住时发送系统通知。
 
-菜单栏应用复用同一只读 Python 数据层，不连接外部服务。首次启动时 macOS 会询问通知权限。
+菜单栏应用复用插件的本地 Python 数据层。首次启动时 macOS 会询问通知权限。
+
+### 跟踪 OpenAI API 预付余额
+
+1. 在 Watchmate 菜单栏的 **OpenAI API 预付余额** 区块选择 **打开账单页**。
+2. 使用浏览器登录 OpenAI Platform，在同一个 API 组织的 Billing overview 查看 Credit balance。
+3. 回到 Watchmate 输入美元金额并保存。下次核对时再次录入，即可看到金额变化和记录时间。
+
+余额为手动记录。菜单栏显示近期快照，`codex_watchmate_api_balance` 可读取最近 30 条。记录保存在 `~/Library/Application Support/CodexWatchmate/api-balance/`，只包含金额和记录时间。公开的 [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 提供费用数据。预付余额可在 [OpenAI 账单页](https://platform.openai.com/settings/organization/billing/overview) 核对。
 
 ## 自定义宠物增强
 

@@ -25,6 +25,27 @@ struct UsageSnapshot: Codable {
     let windows: [UsageWindow]?
 }
 
+struct APIBalanceRecord: Decodable {
+    let amountCents: Int
+    let recordedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case amountCents = "amount_cents"
+        case recordedAt = "recorded_at"
+    }
+}
+
+struct APIBalanceSnapshot: Decodable {
+    let history: [APIBalanceRecord]
+    let changeCents: Int?
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case history, reason
+        case changeCents = "change_cents"
+    }
+}
+
 struct ThreadTask: Codable, Identifiable {
     let id: String
     let title: String
@@ -53,16 +74,18 @@ struct PulseAlert: Codable, Identifiable {
     let message: String
 }
 
-struct Dashboard: Codable {
+struct Dashboard: Decodable {
     let generatedAt: String
     let summary: String
     let alerts: [PulseAlert]
     let usage: UsageSnapshot
     let tasks: TaskSnapshot
+    let apiBalance: APIBalanceSnapshot?
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
         case summary, alerts, usage, tasks
+        case apiBalance = "api_balance"
     }
 }
 
@@ -83,6 +106,9 @@ enum PulseError: LocalizedError {
 @MainActor
 final class PulseModel: ObservableObject {
     @Published var dashboard: Dashboard?
+    @Published private(set) var apiBalance: APIBalanceSnapshot?
+    @Published var apiBalanceInput = ""
+    @Published private(set) var apiBalanceError: String?
     @Published var errorMessage: String?
     @Published var isRefreshing = false
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -90,6 +116,10 @@ final class PulseModel: ObservableObject {
     private var timer: Timer?
     private var previousStatuses: [String: String] = [:]
     private var didLoadOnce = false
+
+    var canRecordAPIBalance: Bool {
+        !isRefreshing && !apiBalanceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var menuTitle: String {
         guard let windows = dashboard?.usage.windows, !windows.isEmpty else { return "—" }
@@ -123,12 +153,31 @@ final class PulseModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         do {
-            let next = try await Self.loadDashboard()
+            let next = try await Self.runDataScript(["--snapshot", "--limit", "8"], as: Dashboard.self)
             sendNotifications(for: next)
             dashboard = next
+            apiBalance = next.apiBalance
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func recordAPIBalance() async {
+        guard canRecordAPIBalance else { return }
+        let amount = apiBalanceInput
+        guard amount.utf8.count <= 128 else {
+            apiBalanceError = "请输入账单页显示的美元金额。"
+            return
+        }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            apiBalance = try await Self.runDataScript(["--record-api-balance"], input: amount, as: APIBalanceSnapshot.self)
+            if apiBalanceInput == amount { apiBalanceInput = "" }
+            apiBalanceError = nil
+        } catch {
+            apiBalanceError = error.localizedDescription
         }
     }
 
@@ -147,7 +196,9 @@ final class PulseModel: ObservableObject {
         }
     }
 
-    private static func loadDashboard() async throws -> Dashboard {
+    private static func runDataScript<Result: Decodable & Sendable>(
+        _ arguments: [String], input: String? = nil, as type: Result.Type
+    ) async throws -> Result {
         try await Task.detached(priority: .utility) {
             guard let scriptURL = Bundle.main.url(forResource: "server", withExtension: "py") else {
                 throw PulseError.resourceMissing
@@ -156,22 +207,33 @@ final class PulseModel: ObservableObject {
             let stdout = Pipe()
             let stderr = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = [scriptURL.path, "--snapshot", "--limit", "8"]
+            process.arguments = [scriptURL.path] + arguments
             process.standardOutput = stdout
             process.standardError = stderr
             var environment = ProcessInfo.processInfo.environment
             environment["CODEX_HOME"] = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".codex").path
             environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            environment["PYTHONIOENCODING"] = "utf-8"
             process.environment = environment
+            let stdin = input.map { _ in Pipe() }
+            if let stdin { process.standardInput = stdin }
             try process.run()
-            process.waitUntilExit()
+            if let stdin, let input {
+                let handle = stdin.fileHandleForWriting
+                defer { handle.closeFile() }
+                try handle.write(contentsOf: Data(input.utf8))
+            }
             let data = stdout.fileHandleForReading.readDataToEndOfFile()
             let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             guard process.terminationStatus == 0 else {
-                throw PulseError.commandFailed(String(data: errorData, encoding: .utf8) ?? "")
+                let message = String(decoding: errorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw PulseError.commandFailed(message)
             }
-            return try JSONDecoder().decode(Dashboard.self, from: data)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(type, from: data)
         }.value
     }
 
@@ -210,6 +272,69 @@ final class PulseModel: ObservableObject {
         if sound { content.sound = .default }
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
+    }
+}
+
+struct APIBalancePanel: View {
+    @ObservedObject var model: PulseModel
+
+    private let billingURL = URL(string: "https://platform.openai.com/settings/organization/billing/overview")!
+
+    var body: some View {
+        GroupBox("OpenAI API 预付余额") {
+            VStack(alignment: .leading, spacing: 7) {
+                if let latest = model.apiBalance?.history.first {
+                    HStack {
+                        Text(usd(latest.amountCents))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(latest.amountCents <= 0 ? Color.red : Color.primary)
+                        Spacer()
+                        Text("手动记录 · \(latest.recordedAt.formatted(date: .numeric, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let change = model.apiBalance?.changeCents {
+                        Text("较上次 \(change > 0 ? "+" : "")\(usd(change))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let history = model.apiBalance?.history, history.count > 1 {
+                        DisclosureGroup("此前记录") {
+                            ForEach(Array(history.dropFirst().prefix(4).enumerated()), id: \.offset) { _, record in
+                                HStack {
+                                    Text(record.recordedAt.formatted(date: .numeric, time: .shortened))
+                                    Spacer()
+                                    Text(usd(record.amountCents)).monospacedDigit()
+                                }
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.caption)
+                    }
+                } else {
+                    Text(model.apiBalance?.reason ?? "打开账单页查看余额，再录入美元金额。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Link("打开账单页", destination: billingURL)
+                    TextField("金额（USD）", text: $model.apiBalanceInput, prompt: Text("金额（USD）"))
+                        .labelsHidden()
+                        .onSubmit(save)
+                    Button("保存", action: save)
+                        .disabled(!model.canRecordAPIBalance)
+                }
+                if let saveError = model.apiBalanceError {
+                    Text(saveError).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .padding(.top, 3)
+        }
+    }
+
+    private func save() {
+        Task { await model.recordAPIBalance() }
+    }
+
+    private func usd(_ cents: Int) -> String {
+        (Decimal(cents) / 100).formatted(.currency(code: "USD").locale(Locale(identifier: "en_US")))
     }
 }
 
@@ -325,12 +450,14 @@ struct PulsePanel: View {
             }
 
             if let windows = model.dashboard?.usage.windows, !windows.isEmpty {
-                GroupBox("剩余用量") {
+                GroupBox("Codex 剩余用量") {
                     VStack(spacing: 10) {
                         ForEach(windows) { UsageRow(window: $0) }
                     }.padding(.top, 3)
                 }
             }
+
+            APIBalancePanel(model: model)
 
             GroupBox("最近任务") {
                 VStack(spacing: 8) {

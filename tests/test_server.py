@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 
 SERVER_PATH = Path(__file__).parents[1] / "scripts" / "server.py"
@@ -37,6 +38,40 @@ class ServerTests(unittest.TestCase):
     def test_initialize_lists_server_info(self) -> None:
         response = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(response["result"]["serverInfo"]["name"], "codex-watchmate")
+
+    def test_api_balance_tool_reports_missing_balance_without_creating_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "api-balance" / "history.sqlite3"
+            with patch.object(server, "API_BALANCE_DB", database):
+                response = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "codex_watchmate_api_balance"},
+                })
+            balance = response["result"]["structuredContent"]
+            self.assertFalse(balance["available"])
+            self.assertEqual(balance["history"], [])
+            self.assertEqual(balance["billing_url"], server.API_BILLING_URL)
+            self.assertFalse(database.parent.exists())
+
+    def test_api_balance_retains_rechecks_and_preserves_signed_cents(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "api-balance" / "history.sqlite3"
+            with patch.object(server, "API_BALANCE_DB", database), patch.object(server, "API_BALANCE_HISTORY_LIMIT", 2):
+                first = server.record_api_balance("$1,234.56")
+                self.assertEqual(first["history"][0]["amount_cents"], 123456)
+                self.assertIsNone(first["change_cents"])
+                server.record_api_balance("0")
+                latest = server.record_api_balance("−$0.07")
+                with self.assertRaises(ValueError):
+                    server.record_api_balance("$1,23.45")
+                self.assertEqual(server.read_api_balance(), latest)
+            self.assertTrue(latest["available"])
+            self.assertEqual(latest["source"], "manual_billing_overview")
+            self.assertEqual([item["amount_cents"] for item in latest["history"]], [-7, 0])
+            self.assertEqual(latest["change_cents"], -7)
+            self.assertTrue(latest["history"][0]["recorded_at"].endswith("+00:00"))
 
     def test_general_limit_wins_over_newer_model_specific_limit(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

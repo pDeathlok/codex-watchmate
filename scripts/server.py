@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import argparse
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +21,9 @@ STATE_DB_CANDIDATES = (
     CODEX_HOME / "state_5.sqlite",
     CODEX_HOME / "sqlite" / "state_5.sqlite",
 )
+API_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview"
+API_BALANCE_DB = Path.home() / "Library" / "Application Support" / "CodexWatchmate" / "api-balance" / "history.sqlite3"
+API_BALANCE_HISTORY_LIMIT = 30
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,64 @@ def _local_time(timestamp: int | None) -> str | None:
     if timestamp is None:
         return None
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone().isoformat(timespec="minutes")
+
+
+def read_api_balance() -> dict[str, Any]:
+    snapshot: dict[str, Any] = {
+        "available": False,
+        "source": "manual_billing_overview",
+        "billing_url": API_BILLING_URL,
+        "currency": "USD",
+        "history": [],
+    }
+    try:
+        if API_BALANCE_DB.is_file():
+            database_uri = API_BALANCE_DB.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(database_uri, uri=True)) as connection:
+                rows = connection.execute(
+                    "SELECT amount_cents, recorded_at FROM balances ORDER BY id DESC LIMIT ?",
+                    (API_BALANCE_HISTORY_LIMIT,),
+                ).fetchall()
+            if rows:
+                snapshot.update(
+                    available=True,
+                    history=[{"amount_cents": amount, "recorded_at": date} for amount, date in rows],
+                    change_cents=rows[0][0] - rows[1][0] if len(rows) > 1 else None,
+                )
+                return snapshot
+    except (OSError, sqlite3.Error):
+        snapshot["reason"] = "无法读取本地 API 余额记录。"
+        return snapshot
+    snapshot["reason"] = "尚未记录 API 余额。请在 Watchmate 菜单栏打开账单页并录入金额。"
+    return snapshot
+
+
+def record_api_balance(value: str) -> dict[str, Any]:
+    cleaned = value.strip().replace("−", "-")
+    match = re.fullmatch(
+        r"(?P<minus>-?)(?:US\$|\$)?"
+        r"(?P<amount>(?:[0-9]{1,3}(?:,[0-9]{3}){1,2}|[0-9]{1,9})(?:\.[0-9]{1,2})?)",
+        cleaned,
+    )
+    if len(value) > 128 or match is None:
+        raise ValueError("请输入账单页显示的美元金额，例如 12.34 或 -0.50。")
+    dollars, _, cents = match["amount"].replace(",", "").partition(".")
+    amount_cents = (int(dollars) * 100 + int(cents.ljust(2, "0"))) * (-1 if match["minus"] else 1)
+
+    API_BALANCE_DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(API_BALANCE_DB)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS balances (id INTEGER PRIMARY KEY, amount_cents INTEGER NOT NULL, recorded_at TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO balances (amount_cents, recorded_at) VALUES (?, ?)",
+            (amount_cents, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        )
+        connection.execute(
+            "DELETE FROM balances WHERE id NOT IN (SELECT id FROM balances ORDER BY id DESC LIMIT ?)",
+            (API_BALANCE_HISTORY_LIMIT,),
+        )
+    return read_api_balance()
 
 
 def _read_json_lines(path: Path) -> list[dict[str, Any]]:
@@ -285,20 +348,26 @@ def build_dashboard(limit: int = 8) -> dict[str, Any]:
         "summary": "需要关注" if alerts else "运行正常",
         "alerts": alerts,
         "usage": usage,
+        "api_balance": read_api_balance(),
         "tasks": tasks,
-        "privacy": "只读取本机用量事件与任务元数据，不返回提示词、会话正文或认证信息。",
+        "privacy": "读取本机用量事件、任务元数据及手动录入的 API 余额，不返回提示词、会话正文或认证信息。",
     }
 
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_watchmate_dashboard",
-        "description": "查看 Codex 剩余用量、近期任务状态与风险提醒的只读总览。",
+        "description": "查看 Codex 剩余用量、手动记录的 OpenAI API 预付余额、近期任务与风险提醒。",
         "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": False},
     },
     {
         "name": "codex_watchmate_usage",
         "description": "读取本机最新 Codex 用量窗口、剩余百分比和重置时间。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "codex_watchmate_api_balance",
+        "description": "读取手动记录的 OpenAI API 预付余额（USD）、记录时间、余额变化和近期历史。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -338,6 +407,8 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
             result = _tool_result(build_dashboard(limit))
         elif name == "codex_watchmate_usage":
             result = _tool_result(read_usage())
+        elif name == "codex_watchmate_api_balance":
+            result = _tool_result(read_api_balance())
         elif name == "codex_watchmate_tasks":
             result = _tool_result(read_tasks(limit))
         else:
@@ -351,11 +422,22 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--snapshot", action="store_true")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--snapshot", action="store_true")
+    operation.add_argument("--record-api-balance", action="store_true")
     parser.add_argument("--limit", type=int, default=8)
     args, _ = parser.parse_known_args()
     if args.snapshot:
         print(json.dumps(build_dashboard(max(1, min(args.limit, 20))), ensure_ascii=False))
+        return
+    if args.record_api_balance:
+        try:
+            snapshot = record_api_balance(sys.stdin.read(129))
+        except ValueError as exc:
+            sys.exit(str(exc))
+        except (OSError, sqlite3.Error):
+            sys.exit("无法保存本地 API 余额记录。")
+        print(json.dumps(snapshot, ensure_ascii=False))
         return
     for raw_line in sys.stdin:
         try:
